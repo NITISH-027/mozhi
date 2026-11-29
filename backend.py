@@ -1,0 +1,487 @@
+"""
+Mozhi - voice tutor prototype (Scaler x Wispr Round 2, Education track).
+Hindi lecture audio in -> simple explanation out in Tamil / Malayalam / Telugu / Kannada, spoken aloud.
+
+Provider chain (best available is used automatically):
+  ASR   : Gemini 3.5 Transcribe (GOOGLE_API_KEY) -> Groq whisper-large-v3 (GROQ_API_KEY) -> local faster-whisper
+  Tutor : Gemini 3.5 Flash (GOOGLE_API_KEY) -> Google Translate via deep-translator (translation only)
+  TTS   : Microsoft edge-tts, free, no key
+"""
+import os, io, re, uuid, asyncio, tempfile, subprocess, traceback, logging
+logging.basicConfig(level=logging.INFO)
+from pathlib import Path
+
+from fastapi import FastAPI, UploadFile, Form
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+
+BASE = Path(__file__).parent
+OUT = BASE / "static" / "out"
+OUT.mkdir(parents=True, exist_ok=True)
+
+LANGS = {
+    "ta": {"name": "Tamil",     "voice": "ta-IN-PallaviNeural"},
+    "ml": {"name": "Malayalam", "voice": "ml-IN-SobhanaNeural"},
+    "te": {"name": "Telugu",    "voice": "te-IN-ShrutiNeural"},
+    "kn": {"name": "Kannada",   "voice": "kn-IN-SapnaNeural"},
+}
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).parent / ".env")
+except Exception:
+    pass
+
+
+_LAT_BRACKET = re.compile(r"\s*\((?:[A-Za-z][A-Za-z0-9 .,&/+''\-]*)\)")
+def clean_tutor_text(text):
+    """Plain target-script text: drop English bracket glosses, LaTeX and markdown noise."""
+    import re as _re
+    t = text
+    # LaTeX math -> plain: \frac{P}{Q} -> P/Q, strip $...$ wrappers and leftover commands
+    for _ in range(4):
+        t = _re.sub(r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r"\1/\2", t)
+    t = t.replace("$$", " ").replace("$", "")
+    t = _re.sub(r"\\(?:times|div|cdot|implies|rightarrow|leftarrow|le|ge|neq|pm|approx)\b",
+                {"times":"x","div":"/","cdot":"x","implies":"->","rightarrow":"->","leftarrow":"<-",
+                 "le":"<=","ge":">=","neq":"!=","pm":"+-","approx":"~"}[_re.match(r"\\([a-z]+)", t[max(0,t.find('\\')):]).group(1)] if False else " ", t) if False else t
+    t = _re.sub(r"\\times", " x ", t)
+    t = _re.sub(r"\\[a-zA-Z]+", " ", t)          # any other \command
+    t = t.replace("{", "").replace("}", "").replace("\\", " ")
+    # markdown noise
+    t = _re.sub(r"[*_`#>]+", "", t)
+    # control chars (form feed etc.)
+    t = _re.sub(r"[\x00-\x08\x0b-\x1f]", " ", t)
+    # English-only bracket glosses like (Wheatstone bridge), (galvanometer)
+    t = _LAT_BRACKET.sub("", t)
+    # tidy spaces
+    t = _re.sub(r"[ \t]{2,}", " ", t)
+    t = _re.sub(r" +([,.;!?])", r"\1", t)
+    return t.strip()
+
+def speechify(text):
+    """TTS-only: make math read naturally when spoken. P/Q = R/S -> P by Q equals R by S. Display text is untouched."""
+    import re as _re
+    t = text
+    t = _re.sub(r"([A-Za-z0-9])\s*/\s*([A-Za-z0-9])", r"\1 by \2", t)
+    t = _re.sub(r"\s*=\s*", " equals ", t)
+    t = _re.sub(r"\s{2,}", " ", t)
+    return t.strip()
+
+CACHE_V = 2  # bump when text/audio cleanup changes; stale caches get their voice regenerated
+
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+HINDI_PROMPT = os.environ.get("HINDI_PROMPT",
+    "यह विद्यालयीन विज्ञान का हिन्दी व्याख्यान है। इसमें ओम का नियम, विभवांतर, विद्युत धारा, प्रतिरोध, "
+    "वोल्ट, एम्पीयर, चालक, परिपथ, रासायनिक अभिक्रिया और जैविक प्रक्रिया जैसे तकनीकी शब्द आते हैं।")
+CACHE = BASE / "static" / "cache"
+CACHE.mkdir(parents=True, exist_ok=True)
+
+_whisper = None
+def transcribe_local(audio_path):
+    global _whisper
+    from faster_whisper import WhisperModel
+    import asr_pipeline
+    if _whisper is None:
+        _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    text, info = asr_pipeline.transcribe_file(_whisper, audio_path, work_dir=str(OUT))
+    return text, {"engine": f"Whisper {WHISPER_MODEL} + Mozhi pipeline (local, offline, free)",
+                  "real": True, "pipeline": info}
+
+def transcribe_gemini(audio_path):
+    from google import genai
+    client = genai.Client(api_key=GOOGLE_API_KEY)
+    f = client.files.upload(file=audio_path)
+    r = client.models.generate_content(
+        model="gemini-3.5-transcribe",
+        contents=[f],
+        config={"transcription_config": {"language_codes": ["hi-IN"]}},
+    )
+    return r.text.strip(), {"engine": "Gemini 3.5 Transcribe (Google free tier)", "real": True}
+
+def transcribe_groq(audio_path):
+    import requests
+    with open(audio_path, "rb") as fh:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            files={"file": (Path(audio_path).name, fh, "audio/wav")},
+            data={"model": "whisper-large-v3", "language": "hi"},
+            timeout=120,
+        )
+    r.raise_for_status()
+    return r.json()["text"].strip(), {"engine": "Whisper large-v3 (Groq free tier)", "real": True}
+
+def transcribe(audio_path):
+    if GOOGLE_API_KEY:
+        try:
+            return transcribe_gemini(audio_path)
+        except Exception:
+            pass
+    if GROQ_API_KEY:
+        try:
+            return transcribe_groq(audio_path)
+        except Exception:
+            pass
+    return transcribe_local(audio_path)
+
+def _gemini_call_with_guard(client, prompt, min_chars, what):
+    """Call gemini-3.5-flash with room to think AND write. max_output_tokens covers thinking tokens too,
+    so a small cap truncates the visible answer (Indic scripts are token-dense). Retry once with a bigger
+    budget; raise if still unusable so the caller falls back to the keyless path instead of showing junk."""
+    attempts = [
+        {"max_output_tokens": 4000, "thinking_config": {"thinking_budget": 512}},
+        {"max_output_tokens": 8000, "thinking_config": {"thinking_budget": 0}},
+    ]
+    last_len, last_finish = 0, "?"
+    for cfg in attempts:
+        r = client.models.generate_content(model="gemini-3.5-flash", contents=prompt, config=cfg)
+        try:
+            text = (r.text or "").strip()
+        except Exception:
+            text = ""
+        finish = "?"
+        try:
+            finish = str(r.candidates[0].finish_reason)
+        except Exception:
+            pass
+        last_len, last_finish = len(text), finish
+        if len(text) >= min_chars and "MAX_TOKENS" not in finish:
+            return text
+        logging.warning("gemini %s unusable (len=%d, finish=%s) - retrying with bigger budget", what, len(text), finish)
+    raise RuntimeError(f"Gemini {what} unusable after retry (last len={last_len}, finish={last_finish}) - falling back to keyless path")
+
+def explain_gemini(transcript, lang_code):
+    from google import genai
+    client = genai.Client(api_key=GOOGLE_API_KEY)
+    lang_name = LANGS[lang_code]["name"]
+    prompt = (
+        f"You are a friendly school tutor for South Indian students who heard this Hindi lecture transcript. "
+        f"Explain the lesson in simple {lang_name}, in 6-10 short sentences, like a patient teacher. "
+        f"Write technical terms transliterated in the target script only - never add English in brackets. Write formulas as plain text like P/Q = R/S, never LaTeX or markdown. "
+        f"Start directly with the explanation - no headings, no notes about the transcript, no translation notes. "
+        f"Do not add topics that are not in the transcript. Never repeat the same word or phrase - every sentence must add new information.\n\nHindi transcript:\n{transcript}"
+    )
+    text = _gemini_call_with_guard(client, prompt, 120, "explain")
+    return text, {"engine": "Gemini 3.5 Flash (Google free tier)", "real": True, "mode": "tutor explanation"}
+
+def explain_translate(transcript, lang_code):
+    from deep_translator import GoogleTranslator, MyMemoryTranslator
+    try:
+        chunks = [transcript[i:i+4500] for i in range(0, len(transcript), 4500)]
+        out = [GoogleTranslator(source="hi", target=lang_code).translate(c) for c in chunks]
+        return " ".join(out).strip(), {"engine": "Google Translate (free, no key)", "real": True,
+                      "mode": "direct translation - add GOOGLE_API_KEY for tutor-style simplification"}
+    except Exception:
+        pass
+    import re, time
+    sents = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", transcript) if s.strip()]
+    # hard-split any over-long sentence at word boundaries (MyMemory caps at 500 chars)
+    chopped = []
+    for s in sents:
+        while len(s) > 440:
+            cut = s.rfind(" ", 0, 440)
+            if cut < 100:
+                cut = 440
+            chopped.append(s[:cut]); s = s[cut:]
+        if s:
+            chopped.append(s)
+    sents = chopped
+    tr = MyMemoryTranslator(source="hi-IN", target={"ta":"ta-IN","ml":"ml-IN","te":"te-IN","kn":"kn-IN"}[lang_code])
+    parts, buf = [], ""
+    for s in sents:
+        if len(buf) + len(s) > 450:
+            parts.append(tr.translate(buf)); time.sleep(1.2); buf = s
+        else:
+            buf = (buf + " " + s).strip()
+    if buf:
+        parts.append(tr.translate(buf))
+    return " ".join(parts).strip(), {"engine": "MyMemory Translate (free, no key)", "real": True,
+                  "mode": "direct translation - add GOOGLE_API_KEY for tutor-style simplification"}
+
+def explain_llm(transcript, lang_code):
+    """No-key LLM tutor step via pollinations.ai (free anonymous tier).
+    Sends the transcript to a third party; used only when no GOOGLE_API_KEY is set."""
+    import json as _json, urllib.request
+    lang_name = LANGS[lang_code]["name"]
+    prompt = (
+        "You are a friendly school tutor for South Indian students. Below is a Hindi transcript of a "
+        "school science lecture. The transcript has small speech-to-text errors - silently correct them "
+        "from context.\n"
+        f"Explain the lesson in simple {lang_name} for a class-10 student, in 6-9 short sentences, like a "
+        "patient teacher. Write technical terms transliterated in the target script only - never add "
+        "English in brackets. Write formulas as plain text like P/Q = R/S, never LaTeX or markdown. "
+        "Do not add topics that are not in the transcript. Never repeat the same word or phrase - every "
+        "sentence must add new information. Write ONLY the explanation in "
+        f"{lang_name}, no headings, no English commentary.\n\nHindi transcript:\n" + transcript
+    )
+    body = _json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request("https://text.pollinations.ai/openai", data=body,
+                                 headers={"Content-Type": "application/json"})
+    r = _json.load(urllib.request.urlopen(req, timeout=90))
+    text = r["choices"][0]["message"]["content"].strip()
+    if len(text) < 40:
+        raise RuntimeError("llm returned too little")
+    return text, {"engine": "LLM tutor via pollinations.ai (free, no key; transcript sent to third party)",
+                  "real": True, "mode": "tutor explanation"}
+
+def explain(transcript, lang_code):
+    if GOOGLE_API_KEY:
+        try:
+            return explain_gemini(transcript, lang_code)
+        except Exception:
+            pass
+    if os.environ.get("VAA_NO_LLM", "0") != "1":
+        import time as _time
+        for _attempt in range(3):
+            try:
+                return explain_llm(transcript, lang_code)
+            except Exception:
+                _time.sleep(12)
+    return explain_translate(transcript, lang_code)
+
+def transcribe_doubt(audio_path):
+    """Local whisper, auto language detection (doubts may be in the student's own language, Hindi or English)."""
+    global _whisper
+    from faster_whisper import WhisperModel
+    if _whisper is None:
+        _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    segments, info = _whisper.transcribe(audio_path, vad_filter=True, beam_size=5)
+    text = " ".join(s.text.strip() for s in segments).strip()
+    return text, {"engine": f"Whisper {WHISPER_MODEL} local (auto-detected: {info.language})", "real": True,
+                  "detected_language": info.language}
+
+def doubt_gemini(lecture_transcript, doubt, lang_code):
+    from google import genai
+    client = genai.Client(api_key=GOOGLE_API_KEY)
+    lang_name = LANGS[lang_code]["name"]
+    prompt = (
+        f"You are a patient school tutor. A student heard a Hindi lecture and asked a doubt. "
+        f"Answer in simple {lang_name}, in 2-4 short sentences, like a teacher. Write technical terms "
+        f"transliterated in the target script only - never add English in brackets. Write formulas as plain "
+        f"text like P/Q = R/S, never LaTeX or markdown. Never repeat the same word or phrase. If the doubt is unrelated to the lecture, say so "
+        f"politely in {lang_name} and answer briefly anyway.\n\nLecture transcript:\n{lecture_transcript}"
+        f"\n\nStudent's doubt:\n{doubt}"
+    )
+    text = _gemini_call_with_guard(client, prompt, 60, "doubt")
+    return text, {"engine": "Gemini 3.5 Flash (Google free tier)", "real": True, "mode": "tutor answer"}
+
+def doubt_llm(lecture_transcript, doubt, lang_code):
+    """No-key LLM doubt answering via pollinations.ai (free anonymous tier; text sent to third party)."""
+    import json as _json, urllib.request
+    lang_name = LANGS[lang_code]["name"]
+    prompt = (
+        "You are a patient school tutor for South Indian students. A student heard a Hindi science "
+        "lecture and asked a doubt. The transcript and doubt may contain small speech-to-text errors - "
+        "silently correct them from context.\n"
+        f"Answer in simple {lang_name} for a class-10 student, in 2-4 short sentences, like a patient "
+        "teacher. Write technical terms transliterated in the target script only - never add English in "
+        "brackets. Write formulas as plain text like P/Q = R/S, never LaTeX or markdown. "
+        "Never repeat the same word or phrase. If the doubt is unrelated to the lecture, say so "
+        f"politely in {lang_name} and still answer briefly. Write ONLY the answer in {lang_name}, no "
+        "headings, no English commentary.\n\nLecture transcript:\n" + lecture_transcript +
+        "\n\nStudent's doubt:\n" + doubt
+    )
+    body = _json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request("https://text.pollinations.ai/openai", data=body,
+                                 headers={"Content-Type": "application/json"})
+    r = _json.load(urllib.request.urlopen(req, timeout=90))
+    text = r["choices"][0]["message"]["content"].strip()
+    if len(text) < 10:
+        raise RuntimeError("llm returned too little")
+    return text, {"engine": "LLM tutor via pollinations.ai (free, no key; text sent to third party)",
+                  "real": True, "mode": "tutor answer"}
+
+def answer_doubt(lecture_transcript, doubt, lang_code):
+    if GOOGLE_API_KEY:
+        try:
+            return doubt_gemini(lecture_transcript, doubt, lang_code)
+        except Exception:
+            pass
+    if os.environ.get("VAA_NO_LLM", "0") != "1":
+        import time as _time
+        for _attempt in range(3):
+            try:
+                return doubt_llm(lecture_transcript, doubt, lang_code)
+            except Exception:
+                _time.sleep(12)
+    raise RuntimeError("no doubt-answering engine available")
+
+async def tts(text, lang_code, out_path):
+    logging.info("tts input [%s]: %s", lang_code, text[:160])
+    import edge_tts
+    voice = LANGS[lang_code]["voice"]
+    await edge_tts.Communicate(text, voice).save(str(out_path))
+    return {"engine": f"Microsoft {voice} (edge-tts, free)", "real": True}
+
+app = FastAPI(title="Mozhi")
+PIPE_LOCK = asyncio.Lock()  # one heavy pipeline run at a time; small-memory hosts OOM on concurrent ASR
+PROGRESS = {}  # run_id -> current stage, for the UI's live stage text
+
+def _stage(run_id, stage, prev=None, t0=None):
+    if run_id:
+        PROGRESS[run_id] = stage
+    if t0 is not None and prev:
+        logging.info("run %s stage %s took %.1fs", run_id or "-", prev, __import__("time").monotonic() - t0)
+    return __import__("time").monotonic()
+    if run_id:
+        PROGRESS[run_id] = stage
+    if t0 is not None:
+        logging.info("run %s stage %s took %.1fs", run_id or "-", stage, __import__("time").monotonic() - t0)
+    return __import__("time").monotonic()
+
+@app.get("/api/status")
+def status():
+    chain = {
+        "asr": ("Gemini 3.5 Transcribe, falls back to Groq whisper-large-v3" if GROQ_API_KEY else "Gemini 3.5 Transcribe") if GOOGLE_API_KEY else ("Groq whisper-large-v3" if GROQ_API_KEY else f"Whisper {WHISPER_MODEL} local"),
+        "tutor": "Gemini 3.5 Flash" if GOOGLE_API_KEY else "LLM tutor via pollinations.ai (free, no key; Google/MyMemory Translate fallback)",
+        "tts": "Microsoft edge-tts",
+        "keys": {"google": bool(GOOGLE_API_KEY), "groq": bool(GROQ_API_KEY)},
+    }
+    return {"languages": {k: v["name"] for k, v in LANGS.items()}, "chain": chain}
+
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB cap
+
+@app.post("/api/explain")
+async def api_explain(audio: UploadFile, language: str = Form("ta"), run_id: str = Form("")):
+    if language not in LANGS:
+        return JSONResponse({"error": "Unknown language."}, status_code=400)
+    raw = await audio.read()
+    if not raw:
+        return JSONResponse({"error": "That file is empty - choose an audio recording."}, status_code=400)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        return JSONResponse({"error": "File too large - keep the clip under 25 MB."}, status_code=413)
+    tmp = BASE / "static" / "out" / f"in_{uuid.uuid4().hex[:8]}.wav"
+    tmp.write_bytes(raw)
+    wav = tmp.with_suffix(".16k.wav")
+    conv = subprocess.run(["ffmpeg", "-y", "-i", str(tmp), "-ar", "16000", "-ac", "1", "-map_metadata", "-1", "-bitexact", str(wav)],
+                          capture_output=True)
+    if conv.returncode != 0 or not wav.exists() or wav.stat().st_size < 3200:
+        tmp.unlink(missing_ok=True); wav.unlink(missing_ok=True)
+        return JSONResponse({"error": "Could not read that as audio - upload mp3, m4a or wav."}, status_code=400)
+    try:
+        import hashlib
+        cache_key = hashlib.md5(wav.read_bytes()).hexdigest() + "_" + language
+        cache_file = CACHE / (cache_key + ".json")
+        if cache_file.exists():
+            try:
+                cached = __import__("json").loads(cache_file.read_text(encoding="utf-8"))
+                audio_file = BASE / cached["audio_url"].lstrip("/")
+                cached["explanation"] = clean_tutor_text(cached.get("explanation", ""))
+                cached["meta"]["cache"] = {"real": True, "note": "served from cache; same clip processed before by the real engines"}
+                if not audio_file.exists() or cached.get("v") != CACHE_V:
+                    # stale voice (pre-cleanup build) or missing file: re-speak the cleaned text, never serve old audio
+                    mp3 = OUT / f"tts_{uuid.uuid4().hex[:8]}.mp3"
+                    tts_meta = await tts(speechify(cached["explanation"][:1800]), language, mp3)
+                    cached["audio_url"] = "/" + mp3.relative_to(BASE).as_posix()
+                    cached["meta"]["tts"] = tts_meta
+                cached["v"] = CACHE_V
+                cache_tmp = cache_file.with_suffix(".tmp")
+                cache_tmp.write_text(__import__("json").dumps(cached, ensure_ascii=False), encoding="utf-8")
+                os.replace(cache_tmp, cache_file)
+                return cached
+            except Exception:
+                pass
+            cache_file.unlink(missing_ok=True)  # corrupt or stale cache: drop and recompute
+        async with PIPE_LOCK:
+            t = _stage(run_id, "transcribing")
+            try:
+                transcript, asr_meta = await asyncio.to_thread(transcribe, str(wav))
+            except Exception as e:
+                traceback.print_exc()
+                return JSONResponse({"error": f"Transcription engine failed ({type(e).__name__}: {e}) - try a shorter or clearer clip."}, status_code=502)
+            if not transcript:
+                return JSONResponse({"error": "No Hindi speech detected in this clip."}, status_code=422)
+            t = _stage(run_id, "explaining", "transcribing", t)
+            try:
+                explanation, tutor_meta = await asyncio.to_thread(explain, transcript, language)
+                explanation = clean_tutor_text(explanation)
+            except Exception as e:
+                traceback.print_exc()
+                return JSONResponse({"error": f"Explanation engine failed ({type(e).__name__}: {e}) - try again in a moment."}, status_code=502)
+            t = _stage(run_id, "speaking", "explaining", t)
+            mp3 = OUT / f"tts_{uuid.uuid4().hex[:8]}.mp3"
+            try:
+                tts_meta = await tts(speechify(explanation[:1800]), language, mp3)
+            except Exception as e:
+                traceback.print_exc()
+                return JSONResponse({"error": f"Voice engine failed ({type(e).__name__}: {e}) - try again in a moment."}, status_code=502)
+        result = {
+            "transcript": transcript,
+            "explanation": explanation,
+            "audio_url": "/" + mp3.relative_to(BASE).as_posix(),
+            "language": LANGS[language]["name"],
+            "meta": {"asr": asr_meta, "tutor": tutor_meta, "tts": tts_meta},
+            "v": CACHE_V,
+        }
+        _stage(run_id, "done", "speaking", t)
+        cache_tmp = cache_file.with_suffix(".tmp")
+        cache_tmp.write_text(__import__("json").dumps(result, ensure_ascii=False), encoding="utf-8")
+        os.replace(cache_tmp, cache_file)  # atomic: a crash never leaves a half-written cache
+        return result
+    finally:
+        tmp.unlink(missing_ok=True)
+        wav.unlink(missing_ok=True)
+
+@app.post("/api/doubt")
+async def api_doubt(audio: UploadFile, language: str = Form("ta"), context: str = Form(""), run_id: str = Form("")):
+    if language not in LANGS:
+        return JSONResponse({"error": "Unknown language."}, status_code=400)
+    raw = await audio.read()
+    if not raw:
+        return JSONResponse({"error": "That recording is empty - speak your doubt after the beep."}, status_code=400)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        return JSONResponse({"error": "Recording too large - keep the doubt short."}, status_code=413)
+    tmp = BASE / "static" / "out" / f"in_{uuid.uuid4().hex[:8]}.wav"
+    tmp.write_bytes(raw)
+    wav = tmp.with_suffix(".16k.wav")
+    conv = subprocess.run(["ffmpeg", "-y", "-i", str(tmp), "-ar", "16000", "-ac", "1", "-map_metadata", "-1", "-bitexact", str(wav)],
+                          capture_output=True)
+    if conv.returncode != 0 or not wav.exists() or wav.stat().st_size < 3200:
+        tmp.unlink(missing_ok=True); wav.unlink(missing_ok=True)
+        return JSONResponse({"error": "Could not read that recording - try again."}, status_code=400)
+    try:
+        async with PIPE_LOCK:
+            t = _stage(run_id, "hearing")
+            try:
+                doubt_text, asr_meta = await asyncio.to_thread(transcribe_doubt, str(wav))
+            except Exception as e:
+                return JSONResponse({"error": f"Could not transcribe the doubt ({type(e).__name__}: {e}) - try again."}, status_code=502)
+            if not doubt_text:
+                return JSONResponse({"error": "Could not hear a question in that recording - speak a little longer."}, status_code=422)
+            t = _stage(run_id, "answering", "hearing", t)
+            try:
+                answer, tutor_meta = await asyncio.to_thread(answer_doubt, context[:6000], doubt_text, language)
+                answer = clean_tutor_text(answer)
+            except Exception:
+                return JSONResponse({"error": "The doubt-answering brain is unavailable right now (free tier quota) - try again in a minute.", "doubt_text": doubt_text}, status_code=502)
+            t = _stage(run_id, "speaking", "answering", t)
+            mp3 = OUT / f"tts_{uuid.uuid4().hex[:8]}.mp3"
+            try:
+                tts_meta = await tts(speechify(answer[:1800]), language, mp3)
+            except Exception as e:
+                traceback.print_exc()
+                return JSONResponse({"error": f"Voice engine failed ({type(e).__name__}: {e}) - try again in a moment."}, status_code=502)
+        _stage(run_id, "done", "speaking", t)
+        return {
+            "doubt_text": doubt_text,
+            "answer": answer,
+            "audio_url": "/" + mp3.relative_to(BASE).as_posix(),
+            "language": LANGS[language]["name"],
+            "meta": {"asr": asr_meta, "tutor": tutor_meta, "tts": tts_meta},
+        }
+    finally:
+        tmp.unlink(missing_ok=True)
+        wav.unlink(missing_ok=True)
+
+@app.get("/api/progress")
+def api_progress(run_id: str = ""):
+    return {"stage": PROGRESS.get(run_id, "")}
+
+@app.get("/")
+def root():
+    return FileResponse(BASE / "static" / "index.html")
+
+app.mount("/static", StaticFiles(directory=BASE / "static", html=False), name="static")

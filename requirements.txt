@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+python-multipart
+faster-whisper==1.2.1
+edge-tts
+deep-translator
+requests
+google-genai
+numpy
+python-dotenv

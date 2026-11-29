@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Mozhi - Hindi lecture, your language</title>
+<style>
+  @font-face {
+    font-family:"Geist";
+    src:url("/static/fonts/Geist-Variable.woff2") format("woff2");
+    font-weight:100 900; font-display:swap;
+  }
+  :root {
+    --bg:#000000; --ink:#eaeaea; --mut:#9a9a9a; --hair:#222222; --hair2:#333333;
+    --amber:#f5a623; --pill:#0c0c0c;
+    --mono:ui-monospace,"SF Mono","Cascadia Mono",Menlo,Consolas,monospace;
+    --sans:"Geist",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif;
+  }
+  * { box-sizing:border-box; margin:0; }
+  html { scroll-behavior:smooth; }
+  body { background:var(--bg); color:var(--ink); font-family:var(--sans); overflow-x:hidden; }
+  .mono { font-family:var(--mono); font-size:10px; letter-spacing:.22em; text-transform:uppercase; color:var(--mut); }
+  .hidden { display:none !important; }
+  :focus-visible { outline:1px solid var(--amber); outline-offset:3px; }
+
+  /* ---------- top nav (tiny mono caps) ---------- */
+  nav {
+    position:fixed; top:0; left:0; right:0; z-index:30;
+    display:flex; align-items:center; gap:26px;
+    padding:16px 28px;
+    background:linear-gradient(180deg, rgba(0,0,0,.82), rgba(0,0,0,0));
+    font-family:var(--mono); font-size:10px; letter-spacing:.2em; text-transform:uppercase;
+  }
+  nav .logo { color:var(--ink); font-weight:700; letter-spacing:.28em; text-decoration:none; }
+  nav .logo span { color:var(--amber); }
+  nav a.nl { color:var(--mut); text-decoration:none; }
+  nav a.nl:hover { color:var(--ink); }
+  nav .spacer { flex:1; }
+  .cta {
+    font-family:var(--mono); font-size:10px; letter-spacing:.18em; text-transform:uppercase;
+    background:transparent; color:var(--ink); border:1px solid var(--hair2); border-radius:999px;
+    padding:9px 18px; cursor:pointer; text-decoration:none; display:inline-block;
+  }
+  .cta:hover { border-color:#565656; }
+  .cta.on { border-color:var(--amber); color:var(--amber); }
+  .cta:disabled { opacity:.4; cursor:wait; }
+
+  /* ---------- hero ---------- */
+  .hero { position:relative; min-height:100vh; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+  .hero img.herobg {
+    position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+    opacity:.92; filter:brightness(1.3); pointer-events:none;
+  }
+  .hero .flareboost { /* intensify the right-edge flare: full-bleed, white-hot at the edge */
+    position:absolute; inset:0; pointer-events:none; mix-blend-mode:screen;
+    background:radial-gradient(52% 100% at 94% 50%, rgba(255,255,255,.42) 0%, rgba(255,240,220,.30) 18%, rgba(245,166,35,.26) 38%, rgba(245,166,35,.08) 58%, transparent 74%);
+  }
+  .heroCenter { position:relative; text-align:center; padding:0 16px; transform:translateY(-3vh);
+    display:flex; flex-direction:column; align-items:center; }
+  .wordmark {
+    font-family:var(--sans);
+    font-size:clamp(120px,23vw,300px); font-weight:500; letter-spacing:-.04em; line-height:.92;
+    user-select:none; text-align:center;
+    background:linear-gradient(100deg, rgba(255,255,255,.10) 0%, rgba(255,255,255,.13) 40%, rgba(245,166,35,.45) 76%, rgba(255,255,255,.68) 100%);
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+  }
+  .inputpill {
+    margin-top:-26px;
+    width:min(540px,86vw); background:var(--pill); border:1px solid var(--hair2); border-radius:999px;
+    padding:15px 16px 15px 24px; color:var(--mut); font-size:14px; cursor:text;
+    display:flex; align-items:center; gap:12px; text-align:left;
+    box-shadow:0 0 60px rgba(0,0,0,.9);
+  }
+  .inputpill:hover { border-color:#4a4a4a; }
+  .inputpill.hasfile { color:var(--ink); }
+  #fileName { color:var(--amber); font-size:11px; font-family:var(--mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #go {
+    width:34px; height:34px; border-radius:50%; flex:none;
+    border:1px solid var(--hair2); background:transparent; color:var(--mut);
+    font-size:14px; cursor:pointer; display:grid; place-items:center;
+  }
+  #go:hover { border-color:var(--amber); color:var(--amber); }
+  #go:disabled { opacity:.35; cursor:default; }
+  #mic {
+    margin-left:auto; width:34px; height:34px; border-radius:50%; flex:none;
+    border:1px solid var(--hair2); background:transparent; color:var(--ink);
+    cursor:pointer; display:grid; place-items:center; font-size:13px;
+  }
+  #mic:hover { border-color:var(--amber); color:var(--amber); }
+  #mic.rec { border-color:#ff5a5a; color:#ff5a5a; animation:pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.45} }
+  #mic + #go { margin-left:8px; }
+  .inputpill.recording { border-color:#ff5a5a; }
+  .rectimer { color:#ff5a5a; font-family:var(--mono); font-size:11px; letter-spacing:.1em; }
+  .spin { display:none; margin-top:16px; font-family:var(--mono); font-size:10px; letter-spacing:.18em; color:var(--amber); text-transform:uppercase; }
+  .errline { display:none; margin-top:14px; max-width:min(540px,86vw); font-family:var(--mono); font-size:10px;
+    letter-spacing:.12em; color:#ff7a7a; text-transform:uppercase; line-height:1.7; }
+
+  /* hero bottom strip: scroll cue, caption, outline buttons */
+  .herofoot {
+    position:absolute; left:0; right:0; bottom:0; z-index:5;
+    display:flex; align-items:flex-end; gap:26px;
+    padding:0 28px 26px;
+  }
+  .cue { font-family:var(--mono); font-size:14px; color:var(--mut); animation:bob 2.2s ease-in-out infinite; }
+  @keyframes bob { 0%,100%{transform:translateY(0)} 50%{transform:translateY(5px)} }
+  .caption { flex:1; max-width:520px; color:var(--mut); font-size:13px; line-height:1.6; }
+  .caption b { color:var(--ink); font-weight:600; }
+  .herobtns { display:flex; gap:10px; flex:none; }
+
+  /* ---------- sections ---------- */
+  .sect { max-width:1180px; margin:0 auto; padding:64px 28px 8px; }
+  .sect .big { font-size:clamp(30px,4.6vw,52px); font-weight:300; letter-spacing:-.02em; margin:14px 0 34px; }
+
+  /* language cards: hairline borders, corner ticks on active, mono pill CTA */
+  .langcards { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; }
+  .langcard {
+    position:relative; border:1px solid var(--hair); background:#050505; cursor:pointer;
+    padding:0 0 16px; text-align:left; color:var(--ink); font-family:inherit;
+    display:flex; flex-direction:column;
+  }
+  .langcard:hover { border-color:#3a3a3a; }
+  .langcard.on { border-color:var(--amber); }
+  .langcard .tick { position:absolute; inset:0; pointer-events:none; opacity:0; transition:opacity .15s; }
+  .langcard.on .tick { opacity:1; }
+  .langcard .tick::before, .langcard .tick::after,
+  .langcard .tick b::before, .langcard .tick b::after {
+    content:""; position:absolute; width:9px; height:9px; border-color:var(--amber); border-style:solid;
+  }
+  .langcard .tick::before { top:-1px; left:-1px; border-width:1px 0 0 1px; }
+  .langcard .tick::after { top:-1px; right:-1px; border-width:1px 1px 0 0; }
+  .langcard .tick b::before { bottom:-1px; left:-1px; border-width:0 0 1px 1px; }
+  .langcard .tick b::after { bottom:-1px; right:-1px; border-width:0 1px 1px 0; }
+  .langcard img.band { width:100%; height:150px; object-fit:cover; object-position:50% 57%; display:block; opacity:.92; }
+  .langcard .lc-body { padding:14px 16px 4px; display:flex; justify-content:space-between; align-items:baseline; }
+  .langcard .name { font-size:15px; font-weight:600; }
+  .langcard.on .name { color:var(--amber); }
+  .langcard .native { font-family:var(--mono); font-size:10px; letter-spacing:.14em; color:var(--mut); }
+  .langcard .lc-cta { margin:auto 16px 0; padding-top:16px; }
+  .langcard .lc-cta .cta { font-size:9px; padding:8px 14px; color:var(--mut); }
+  .langcard.on .lc-cta .cta { color:var(--amber); border-color:#4a3a1a; }
+
+  /* result cards */
+  .cards { display:grid; gap:14px; }
+  .card { position:relative; border:1px solid var(--hair); padding:20px 20px 22px; background:#050505; }
+  .card::before, .card::after,
+  .card .tick::before, .card .tick::after { content:""; position:absolute; width:9px; height:9px; border-color:#3d3d3d; border-style:solid; }
+  .card::before { top:-1px; left:-1px; border-width:1px 0 0 1px; }
+  .card::after { top:-1px; right:-1px; border-width:1px 1px 0 0; }
+  .card .tick::before { bottom:-1px; left:-1px; border-width:0 0 1px 1px; }
+  .card .tick::after { bottom:-1px; right:-1px; border-width:0 1px 1px 0; }
+  .card .tick { position:absolute; inset:0; pointer-events:none; }
+  .card .body { margin-top:14px; font-size:15px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .card .badge { font-family:var(--mono); font-size:9px; letter-spacing:.14em; color:#6ee7a8; text-transform:uppercase; margin-left:8px; }
+  .card .warn { color:var(--amber); }
+  audio { width:100%; margin-top:14px; filter:invert(.92) hue-rotate(180deg); }
+  .doubtrow { margin-top:14px; display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+  #doubtMic.rec { border-color:#ff5a5a; color:#ff5a5a; animation:pulse 1.2s ease-in-out infinite; }
+
+  .howrow { padding:56px 28px 20px; font-family:var(--mono); font-size:10px; letter-spacing:.2em; color:var(--mut); text-transform:uppercase; text-align:center; }
+  .howrow b { color:var(--ink); font-weight:400; }
+  .foot { padding:0 28px 40px; text-align:center; color:#4c4c4c; font-family:var(--mono); font-size:9px; letter-spacing:.14em; text-transform:uppercase; }
+
+  @media (max-width:900px) {
+    nav { gap:16px; padding:14px 18px; }
+    nav a.nl { display:none; }
+    .langcards { grid-template-columns:repeat(2,1fr); }
+    .herofoot { flex-wrap:wrap; gap:14px; padding:0 18px 20px; }
+    .caption { flex:1 1 100%; order:2; }
+    .cue { order:1; }
+    .herobtns { order:3; }
+  }
+  @media (max-width:560px) {
+    .langcards { grid-template-columns:1fr; }
+    .inputpill { padding:13px 12px 13px 18px; font-size:13px; margin-top:-14px; }
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <a class="logo" href="#top">MOZHI<span>.</span></a>
+  <a class="nl" href="#languages">Languages</a>
+  <a class="nl" href="#how">How it works</a>
+  <span class="spacer"></span>
+  <a class="cta" href="#languages">Try Mozhi</a>
+</nav>
+
+<section class="hero" id="top">
+  <img class="herobg" src="/static/art/hero.webp" alt="">
+  <div class="flareboost"></div>
+  <div class="heroCenter">
+    <div class="wordmark">Mozhi</div>
+    <div class="inputpill" id="upl" tabindex="0" role="button" aria-label="Upload a Hindi lecture clip">
+      <span id="uplText">Upload a Hindi lecture clip</span>
+      <span id="fileName"></span>
+      <button id="mic" title="Record" aria-label="Record lecture or question">&#9679;</button>
+      <button id="go" title="Explain" aria-label="Explain" disabled>&#8594;</button>
+    </div>
+    <div class="spin" id="spin">Listening &amp; preparing&hellip;</div>
+    <div class="errline" id="errline"></div>
+    <input type="file" id="file" accept="audio/*" hidden>
+  </div>
+  <div class="herofoot">
+    <div class="cue">&#8595;</div>
+    <p class="caption">A Hindi lecture is enough. <b>Understand it in your own language</b> - we transcribe it, simplify it like a tutor, and read it out loud.</p>
+    <div class="herobtns">
+      <button class="cta" id="sample">Sample lecture &middot; 63s</button>
+      <a class="cta" href="#how">How it works</a>
+    </div>
+  </div>
+</section>
+
+<section class="sect" id="languages">
+  <div class="mono">[ Languages ]</div>
+  <div class="big">One lecture, four languages.</div>
+  <div class="langcards" id="langs"></div>
+</section>
+
+<section class="sect cards hidden" id="resCard">
+  <div class="card"><i class="tick"></i>
+    <div class="mono">[ Transcript &middot; Hindi ]<span class="badge" id="asrBadge"></span><span class="badge warn" id="cacheBadge" style="display:none"></span></div>
+    <div class="body" id="transcript"></div>
+  </div>
+  <div class="card"><i class="tick"></i>
+    <div class="mono">[ Explanation &middot; <span id="langName"></span> ]<span class="badge" id="tutorBadge"></span><span class="badge warn" id="tutorNote" style="display:none"></span></div>
+    <div class="body" id="explanation"></div>
+  </div>
+  <div class="card"><i class="tick"></i>
+    <div class="mono">[ Listen ]<span class="badge" id="ttsBadge"></span></div>
+    <audio id="player" controls></audio>
+  </div>
+  <div class="card"><i class="tick"></i>
+    <div class="mono">[ Ask a doubt &middot; by voice ]</div>
+    <div class="doubtrow">
+      <button class="cta" id="doubtMic">&#9679; &nbsp;Speak your doubt</button>
+      <span class="mono" id="doubtStatus">Tap, ask in your language or Hindi, tap again to send</span>
+    </div>
+  </div>
+  <div id="doubts" class="cards"></div>
+</section>
+
+<div class="howrow" id="how">Hindi lecture in &nbsp;&rarr;&nbsp; transcript &nbsp;&rarr;&nbsp; <b>your language</b> &nbsp;&rarr;&nbsp; voice out</div>
+<div class="foot" id="chain"></div>
+
+<script>
+const LANG_ORDER = ["ta","ml","te","kn"];
+const LANG_META = {
+  ta:{name:"Tamil", native:"தமிழ்"},
+  ml:{name:"Malayalam", native:"മലയാളം"},
+  te:{name:"Telugu", native:"తెలుగు"},
+  kn:{name:"Kannada", native:"ಕನ್ನಡ"},
+};
+let lang = "ta", file = null, runSeq = 0, activeCtl = null;
+const $ = id => document.getElementById(id);
+
+function setLang(code){
+  lang = code;
+  document.querySelectorAll(".langcard").forEach(p=>{
+    p.classList.toggle("on", p.dataset.code === code);
+  });
+}
+function showErr(msg){
+  const e = $("errline");
+  if(msg){ e.textContent = msg; e.style.display = "block"; }
+  else { e.textContent = ""; e.style.display = "none"; }
+}
+
+fetch("/api/status").then(r=>r.json()).then(s=>{
+  const el = $("langs");
+  LANG_ORDER.forEach(code=>{
+    const b = document.createElement("button");
+    b.className = "langcard" + (code===lang ? " on":"");
+    b.dataset.code = code;
+    b.innerHTML = '<i class="tick"><b></b></i><img class="band" src="/static/art/' + code + '.webp" alt="">' +
+      '<div class="lc-body"><span class="name">' + s.languages[code] + '</span>' +
+      '<span class="native">' + LANG_META[code].native + '</span></div>' +
+      '<div class="lc-cta"><span class="cta">Explain in ' + s.languages[code] + ' &#8599;</span></div>';
+    b.onclick = ()=>{ setLang(code); if(file) run(); };
+    el.appendChild(b);
+  });
+  $("chain").textContent = "PIPELINE - ASR: " + s.chain.asr + " | TUTOR: " + s.chain.tutor + " | VOICE: " + s.chain.tts;
+}).catch(()=>{ $("chain").textContent = "PIPELINE STATUS UNAVAILABLE"; });
+
+$("upl").onclick = e => { if(e.target.id !== "go") $("file").click(); };
+$("upl").onkeydown = e => { if((e.key === "Enter" || e.key === " ") && e.target.id !== "go"){ e.preventDefault(); $("file").click(); } };
+$("file").onchange = e => {
+  file = e.target.files[0] || null;
+  $("fileName").textContent = file ? file.name : "";
+  $("uplText").textContent = file ? "" : "Upload a Hindi lecture clip";
+  $("upl").classList.toggle("hasfile", !!file);
+  $("go").disabled = !file;
+  showErr("");
+};
+$("sample").onclick = async ()=>{
+  try {
+    const b = await fetch("/static/demo/real_wheatstone.mp3").then(r=>{
+      if(!r.ok) throw new Error("sample missing");
+      return r.blob();
+    });
+    file = new File([b], "real_wheatstone.mp3", {type:"audio/mpeg"});
+    $("fileName").textContent = "sample: real_wheatstone.mp3";
+    $("uplText").textContent = "";
+    $("upl").classList.add("hasfile");
+    $("go").disabled = false;
+    showErr("");
+    run();
+  } catch(e){ showErr("Could not load the bundled sample clip."); }
+};
+
+$("go").onclick = e => { e.stopPropagation(); if(file) run(); };
+
+/* ---------- voice recording (lecture or question) ---------- */
+let mediaRec = null, recChunks = [], recTimer = null, recStart = 0, recStream = null;
+
+function fmtT(ms){ const s = Math.floor(ms/1000); return String(Math.floor(s/60)).padStart(1,"0") + ":" + String(s%60).padStart(2,"0"); }
+
+async function startRec(btn, uplMode){
+  if(!navigator.mediaDevices || !window.MediaRecorder){ showErr("This browser cannot record audio - use the upload option."); return false; }
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({audio:true});
+  } catch(e){ showErr("Microphone blocked - allow mic access, or upload a clip instead."); return false; }
+  recChunks = [];
+  mediaRec = new MediaRecorder(recStream);
+  mediaRec.ondataavailable = ev => { if(ev.data.size) recChunks.push(ev.data); };
+  mediaRec.start(250);
+  recStart = Date.now();
+  btn.classList.add("rec");
+  if(uplMode){
+    $("upl").classList.add("recording");
+    $("uplText").innerHTML = 'Recording <span class="rectimer" id="rectimer">0:00</span> - tap &#9632; to stop';
+    recTimer = setInterval(()=>{ const t=$("rectimer"); if(t) t.textContent = fmtT(Date.now()-recStart); }, 500);
+  }
+  return true;
+}
+
+function stopRec(){
+  return new Promise(res=>{
+    if(!mediaRec){ res(null); return; }
+    mediaRec.onstop = ()=>{
+      if(recStream) recStream.getTracks().forEach(t=>t.stop());
+      const type = mediaRec.mimeType || "audio/webm";
+      const ext = type.includes("ogg") ? "ogg" : (type.includes("mp4") ? "m4a" : "webm");
+      res(new File(recChunks, "voice." + ext, {type}));
+    };
+    mediaRec.stop();
+    clearInterval(recTimer);
+  });
+}
+
+$("mic").onclick = async e => {
+  e.stopPropagation();
+  if(mediaRec){ // stop -> auto-run (hands-free)
+    const f = await stopRec(); mediaRec = null;
+    $("mic").classList.remove("rec"); $("upl").classList.remove("recording");
+    $("uplText").textContent = "";
+    if(f && f.size > 1000){
+      file = f;
+      $("fileName").textContent = "recorded " + fmtT(Date.now()-recStart) + " (" + f.name + ")";
+      $("upl").classList.add("hasfile");
+      $("go").disabled = false; showErr("");
+      run();
+    } else {
+      $("uplText").textContent = "Upload a Hindi lecture clip";
+      showErr("Recording was too short - hold the mic a little longer.");
+    }
+  } else {
+    await startRec($("mic"), true);
+  }
+};
+
+/* ---------- voice doubts ---------- */
+let doubtRec = null, doubtChunks = [], doubtStream = null, lastTranscript = "";
+
+$("doubtMic").onclick = async ()=>{
+  const btn = $("doubtMic"), st = $("doubtStatus");
+  if(doubtRec){
+    const f = await new Promise(res=>{
+      doubtRec.onstop = ()=>{
+        if(doubtStream) doubtStream.getTracks().forEach(t=>t.stop());
+        const type = doubtRec.mimeType || "audio/webm";
+        const ext = type.includes("ogg") ? "ogg" : (type.includes("mp4") ? "m4a" : "webm");
+        res(new File(doubtChunks, "doubt." + ext, {type}));
+      };
+      doubtRec.stop();
+    });
+    doubtRec = null; btn.classList.remove("rec");
+    if(!f || f.size < 1000){ st.textContent = "Too short - tap and speak a little longer"; return; }
+    st.textContent = "Sending\u2026";
+    const rid2 = Math.random().toString(36).slice(2);
+    const fd = new FormData();
+    fd.append("audio", f); fd.append("language", lang); fd.append("context", lastTranscript); fd.append("run_id", rid2);
+    const DSTAGE = {hearing:"Hearing your doubt\u2026", answering:"Thinking\u2026", speaking:"Speaking\u2026"};
+    const dpoll = setInterval(()=>{
+      fetch("/api/progress?run_id=" + rid2).then(r=>r.json()).then(p=>{
+        if(p.stage && DSTAGE[p.stage]) st.textContent = DSTAGE[p.stage];
+      }).catch(()=>{});
+    }, 700);
+    try {
+      const r = await fetch("/api/doubt", {method:"POST", body:fd});
+      const d = await r.json().catch(()=>({error:"Unexpected server reply (" + r.status + ")."}));
+      if(!r.ok || d.error){
+        st.textContent = d.error || ("Server error " + r.status);
+        if(d.doubt_text) st.textContent += " (heard: " + d.doubt_text + ")";
+        return;
+      }
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = '<i class="tick"></i>' +
+        '<div class="mono">[ Doubt &middot; ' + d.language.toUpperCase() + ' ]<span class="badge">REAL - ' + d.meta.asr.engine + '</span></div>' +
+        '<div class="body">' + d.doubt_text.replace(/</g,"&lt;") + '</div>' +
+        '<div class="mono" style="margin-top:14px">[ Answer ]<span class="badge">REAL - ' + d.meta.tutor.engine + '</span></div>' +
+        '<div class="body">' + d.answer.replace(/</g,"&lt;") + '</div>' +
+        '<audio controls src="' + d.audio_url + '"></audio>';
+      $("doubts").appendChild(card);
+      card.scrollIntoView({behavior:"smooth", block:"center"});
+      card.querySelector("audio").play().catch(()=>{});
+      st.textContent = "Tap, ask in your language or Hindi, tap again to send";
+    } catch(e){ st.textContent = "Network error - could not reach the Mozhi server."; }
+    finally { clearInterval(dpoll); }
+  } else {
+    if(!navigator.mediaDevices || !window.MediaRecorder){ st.textContent = "This browser cannot record audio"; return; }
+    try {
+      doubtStream = await navigator.mediaDevices.getUserMedia({audio:true});
+    } catch(e){ st.textContent = "Microphone blocked - allow mic access first"; return; }
+    doubtChunks = [];
+    doubtRec = new MediaRecorder(doubtStream);
+    doubtRec.ondataavailable = ev => { if(ev.data.size) doubtChunks.push(ev.data); };
+    doubtRec.start(250);
+    btn.classList.add("rec");
+    st.textContent = "Listening... tap again to send";
+  }
+};
+
+async function run(){
+  if(!file) return;
+  // latest click wins: abort any in-flight request, ignore its late response
+  if(activeCtl) activeCtl.abort();
+  const ctl = activeCtl = new AbortController();
+  const seq = ++runSeq;
+  $("go").disabled = true; $("spin").style.display="block";
+  $("resCard").classList.add("hidden"); showErr("");
+  const rid = Math.random().toString(36).slice(2);
+  const fd = new FormData(); fd.append("audio", file); fd.append("language", lang); fd.append("run_id", rid);
+  const STAGE = {transcribing:"Transcribing Hindi\u2026", explaining:"Explaining in " + LANG_META[lang].name + "\u2026", speaking:"Speaking\u2026"};
+  const poller = setInterval(()=>{
+    fetch("/api/progress?run_id=" + rid).then(r=>r.json()).then(p=>{
+      if(p.stage && STAGE[p.stage]) $("spin").textContent = STAGE[p.stage];
+    }).catch(()=>{});
+  }, 700);
+  try {
+    const r = await fetch("/api/explain", {method:"POST", body:fd, signal:ctl.signal});
+    const d = await r.json().catch(()=>({error:"Unexpected server reply (" + r.status + ")."}));
+    if(seq !== runSeq) return; // a newer run took over
+    if(!r.ok || d.error){ showErr(d.error || ("Server error " + r.status + ".")); return; }
+    $("langName").textContent = d.language;
+    $("transcript").textContent = d.transcript;
+    lastTranscript = d.transcript;
+    $("explanation").textContent = d.explanation;
+    $("player").src = d.audio_url;
+    $("asrBadge").textContent = "REAL - " + d.meta.asr.engine;
+    if(d.meta.cache){
+      $("cacheBadge").style.display="inline";
+      $("cacheBadge").textContent = "CACHED - SAME CLIP PROCESSED BEFORE";
+    } else { $("cacheBadge").style.display="none"; }
+    $("tutorBadge").textContent = "REAL - " + d.meta.tutor.engine;
+    if(d.meta.tutor.mode.indexOf("direct translation") === 0){
+      $("tutorNote").style.display="inline";
+      $("tutorNote").textContent = "fallback translator used";
+    } else { $("tutorNote").style.display="none"; }
+    $("ttsBadge").textContent = "REAL - " + d.meta.tts.engine;
+    $("chain").textContent = "PIPELINE - ASR: " + d.meta.asr.engine + " | TUTOR: " + d.meta.tutor.engine + " | VOICE: " + d.meta.tts.engine;
+    $("resCard").classList.remove("hidden");
+    $("resCard").scrollIntoView({behavior:"smooth", block:"start"});
+    $("player").play().catch(()=>{});
+  } catch(e){
+    if(e.name !== "AbortError" && seq === runSeq){
+      showErr("Network error - could not reach the Mozhi server.");
+    }
+  } finally {
+    clearInterval(poller);
+    if(seq === runSeq){
+      $("go").disabled = !file; $("spin").style.display="none"; $("spin").textContent = "Listening & preparing\u2026";
+      if(activeCtl === ctl) activeCtl = null;
+    }
+  }
+}
+</script>
+</body>
+</html>
