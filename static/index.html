@@ -410,7 +410,7 @@ $("doubtMic").onclick = async ()=>{
       card.innerHTML = '<i class="tick"></i>' +
         '<div class="mono">[ Doubt &middot; ' + d.language.toUpperCase() + ' ]<span class="badge">REAL - ' + d.meta.asr.engine + '</span></div>' +
         '<div class="body">' + d.doubt_text.replace(/</g,"&lt;") + '</div>' +
-        '<div class="mono" style="margin-top:14px">[ Answer ]<span class="badge">REAL - ' + d.meta.tutor.engine + '</span></div>' +
+        '<div class="mono" style="margin-top:14px">[ Answer ]<span class="badge">' + (d.meta.tutor.real === false ? "BUSY - " : "REAL - ") + d.meta.tutor.engine + '</span></div>' +
         '<div class="body">' + d.answer.replace(/</g,"&lt;") + '</div>' +
         '<audio controls src="' + d.audio_url + '"></audio>';
       $("doubts").appendChild(card);
@@ -464,7 +464,7 @@ async function run(){
       $("cacheBadge").style.display="inline";
       $("cacheBadge").textContent = "CACHED - SAME CLIP PROCESSED BEFORE";
     } else { $("cacheBadge").style.display="none"; }
-    $("tutorBadge").textContent = "REAL - " + d.meta.tutor.engine;
+    $("tutorBadge").textContent = (d.meta.tutor.real === false ? "BUSY - " : "REAL - ") + d.meta.tutor.engine;
     if(d.meta.tutor.mode.indexOf("direct translation") === 0){
       $("tutorNote").style.display="inline";
       $("tutorNote").textContent = "fallback translator used";

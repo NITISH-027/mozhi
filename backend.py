@@ -202,9 +202,7 @@ def _gemini_call_with_guard(client, prompt, min_chars, what):
     budget; raise if still unusable so the caller falls back to the keyless path instead of showing junk."""
     attempts = [(_safe_gemini_config(c), t) for c, t in [
         ({"max_output_tokens": 1500, "thinking_config": {"thinking_budget": 0},
-          "automatic_function_calling": {"disable": True}}, 15),
-        ({"max_output_tokens": 8000, "thinking_config": {"thinking_budget": 0},
-          "automatic_function_calling": {"disable": True}}, 10),
+          "automatic_function_calling": {"disable": True}}, 12),
     ]]
     last_len, last_finish = 0, "?"
     for cfg, attempt_timeout in attempts:
@@ -287,9 +285,65 @@ def explain_translate(transcript, lang_code):
     return " ".join(parts).strip(), {"engine": "MyMemory Translate (free, no key)", "real": True,
                   "mode": "direct translation - add GOOGLE_API_KEY for tutor-style simplification"}
 
-def explain_groq(transcript, lang_code):
-    """Tutor step via Groq's Llama (fast inference, free tier) - fallback when Gemini is slow or rate-limited."""
+_GROQ_MODELS = None
+_GROQ_MODEL_PREFS = ("llama-3.3-70b", "llama-3.1-70b", "gpt-oss-120b", "gpt-oss-20b", "qwen", "llama-3.3", "llama", "gemma", "mixtral")
+
+def _groq_chat_models():
+    """Chat models actually served for this key, best first. Cached per process; safe default if listing fails."""
+    global _GROQ_MODELS
+    if _GROQ_MODELS:
+        return _GROQ_MODELS
     import requests
+    ids = []
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models",
+                         headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, timeout=15)
+        r.raise_for_status()
+        ids = [m.get("id", "") for m in r.json().get("data", [])]
+    except Exception:
+        logging.exception("groq model list failed - using built-in preference order")
+    chat = [i for i in ids if not any(b in i.lower() for b in ("whisper", "tts", "guard", "playai", "moderation"))]
+    ordered = []
+    for pref in _GROQ_MODEL_PREFS:
+        ordered += [i for i in chat if pref in i.lower() and i not in ordered]
+    ordered += [i for i in chat if i not in ordered]
+    if not ordered:
+        ordered = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"]
+    logging.info("groq chat models available: %s", ordered[:5])
+    _GROQ_MODELS = ordered
+    return _GROQ_MODELS
+
+def _groq_chat(prompt, max_tokens, what):
+    """One Groq chat completion; on 404 (model retired) tries the next available model. Logs response bodies on failure."""
+    import requests
+    models = _groq_chat_models()
+    last = None
+    for model in list(models)[:4]:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                json={"model": model, "messages": [{"role": "user", "content": prompt}],
+                      "max_tokens": max_tokens, "temperature": 0.4},
+                timeout=30,
+            )
+            if r.status_code == 404:
+                logging.warning("groq %s: model %s not served (404) - trying next; body: %s", what, model, r.text[:200])
+                last = RuntimeError(f"groq model {model} not served (404)")
+                continue
+            if r.status_code >= 400:
+                logging.error("groq %s: model %s HTTP %d; body: %s", what, model, r.status_code, r.text[:300])
+            r.raise_for_status()
+            text = r.json()["choices"][0]["message"]["content"].strip()
+            if model != models[0]:
+                models.insert(0, models.pop(models.index(model)))  # stick the working model first
+            return text, model
+        except requests.exceptions.ConnectionError as e:
+            raise RuntimeError(f"groq unreachable: {e}")
+    raise last or RuntimeError("no groq chat model available")
+
+def explain_groq(transcript, lang_code):
+    """Tutor step via Groq's Llama-class model (fast inference, free tier) - primary when a Groq key exists."""
     lang_name = LANGS[lang_code]["name"]
     prompt = (
         f"You are a friendly school tutor for South Indian students who heard this Hindi lecture transcript. "
@@ -298,23 +352,13 @@ def explain_groq(transcript, lang_code):
         f"Start directly with the explanation - no headings, no notes about the transcript. Never repeat the same word or phrase. "
         f"Do not add topics that are not in the transcript.\n\nHindi transcript:\n{transcript}"
     )
-    r = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-        json={"model": "llama-3.3-70b-versatile",
-              "messages": [{"role": "user", "content": prompt}],
-              "max_tokens": 1200, "temperature": 0.4},
-        timeout=30,
-    )
-    r.raise_for_status()
-    text = r.json()["choices"][0]["message"]["content"].strip()
+    text, model = _groq_chat(prompt, 1200, "explain")
     if len(text) < 120:
         raise RuntimeError(f"groq tutor answer too short ({len(text)} chars)")
-    return text, {"engine": "Llama 3.3 70B via Groq (free tier)", "real": True, "mode": "tutor explanation"}
+    return text, {"engine": f"{model} via Groq (free tier)", "real": True, "mode": "tutor explanation"}
 
 def doubt_groq(lecture_transcript, doubt, lang_code):
-    """Doubt answering via Groq's Llama - fallback when Gemini is slow or rate-limited."""
-    import requests
+    """Doubt answering via Groq - primary when a Groq key exists."""
     lang_name = LANGS[lang_code]["name"]
     prompt = (
         f"You are a patient school tutor. A student heard a Hindi lecture and asked a doubt. "
@@ -324,19 +368,10 @@ def doubt_groq(lecture_transcript, doubt, lang_code):
         f"If the doubt is unrelated to the lecture, say so politely in {lang_name} and answer briefly anyway."
         f"\n\nLecture transcript:\n{lecture_transcript}\n\nStudent's doubt:\n{doubt}"
     )
-    r = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-        json={"model": "llama-3.3-70b-versatile",
-              "messages": [{"role": "user", "content": prompt}],
-              "max_tokens": 600, "temperature": 0.4},
-        timeout=30,
-    )
-    r.raise_for_status()
-    text = r.json()["choices"][0]["message"]["content"].strip()
+    text, model = _groq_chat(prompt, 600, "doubt")
     if len(text) < 40:
         raise RuntimeError(f"groq doubt answer too short ({len(text)} chars)")
-    return text, {"engine": "Llama 3.3 70B via Groq (free tier)", "real": True, "mode": "tutor answer"}
+    return text, {"engine": f"{model} via Groq (free tier)", "real": True, "mode": "tutor answer"}
 
 def explain_llm(transcript, lang_code):
     """No-key LLM tutor step via pollinations.ai (free anonymous tier).
@@ -357,7 +392,7 @@ def explain_llm(transcript, lang_code):
     body = _json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request("https://text.pollinations.ai/openai", data=body,
                                  headers={"Content-Type": "application/json"})
-    r = _json.load(urllib.request.urlopen(req, timeout=45))
+    r = _json.load(urllib.request.urlopen(req, timeout=20))
     text = r["choices"][0]["message"]["content"].strip()
     if len(text) < 40:
         raise RuntimeError("llm returned too little")
@@ -366,22 +401,6 @@ def explain_llm(transcript, lang_code):
 
 def explain(transcript, lang_code):
     import concurrent.futures as _cf
-    if GOOGLE_API_KEY:
-        import time as _time
-        for _attempt in range(2):
-            t0 = _mono()
-            try:
-                out = explain_gemini(transcript, lang_code)
-                logging.info("provider gemini-tutor OK in %.1fs", _mono() - t0)
-                return out
-            except _cf.TimeoutError:
-                logging.exception("provider gemini-tutor FAILED after %.1fs (timeout) - falling back to next provider", _mono() - t0)
-                break
-            except Exception:
-                logging.exception("provider gemini-tutor FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
-                if _attempt == 0:
-                    _time.sleep(4)  # transient 429s usually clear in seconds
-        logging.warning("provider gemini-tutor gave up - falling back to groq")
     if GROQ_API_KEY:
         t0 = _mono()
         try:
@@ -389,7 +408,17 @@ def explain(transcript, lang_code):
             logging.info("provider groq-tutor OK in %.1fs", _mono() - t0)
             return out
         except Exception:
-            logging.exception("provider groq-tutor FAILED after %.1fs - falling back to pollinations", _mono() - t0)
+            logging.exception("provider groq-tutor FAILED after %.1fs - falling back to gemini", _mono() - t0)
+    if GOOGLE_API_KEY:
+        t0 = _mono()
+        try:
+            out = explain_gemini(transcript, lang_code)
+            logging.info("provider gemini-tutor OK in %.1fs", _mono() - t0)
+            return out
+        except _cf.TimeoutError:
+            logging.exception("provider gemini-tutor FAILED after %.1fs (timeout) - falling back to next provider", _mono() - t0)
+        except Exception:
+            logging.exception("provider gemini-tutor FAILED after %.1fs - falling back to next provider", _mono() - t0)
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
         for _attempt in range(2):
@@ -401,7 +430,14 @@ def explain(transcript, lang_code):
             except Exception:
                 logging.exception("provider pollinations-tutor FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
                 _time.sleep(3)
-    return explain_translate(transcript, lang_code)
+    try:
+        out = explain_translate(transcript, lang_code)
+        logging.info("provider translate-tutor OK")
+        return out
+    except Exception:
+        logging.exception("provider translate-tutor FAILED - all engines exhausted")
+    return ("All explanation engines are busy right now. Please wait a minute and try again.", {
+        "engine": "none - all providers busy", "real": False, "mode": "temporary failure"})
 
 def transcribe_doubt(audio_path):
     """Doubt audio ASR with language auto-detection (doubts may be in the student's own language, Hindi or English).
@@ -466,7 +502,7 @@ def doubt_llm(lecture_transcript, doubt, lang_code):
     body = _json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request("https://text.pollinations.ai/openai", data=body,
                                  headers={"Content-Type": "application/json"})
-    r = _json.load(urllib.request.urlopen(req, timeout=45))
+    r = _json.load(urllib.request.urlopen(req, timeout=20))
     text = r["choices"][0]["message"]["content"].strip()
     if len(text) < 10:
         raise RuntimeError("llm returned too little")
@@ -475,22 +511,6 @@ def doubt_llm(lecture_transcript, doubt, lang_code):
 
 def answer_doubt(lecture_transcript, doubt, lang_code):
     import concurrent.futures as _cf
-    if GOOGLE_API_KEY:
-        import time as _time
-        for _attempt in range(2):
-            t0 = _mono()
-            try:
-                out = doubt_gemini(lecture_transcript, doubt, lang_code)
-                logging.info("provider gemini-doubt OK in %.1fs", _mono() - t0)
-                return out
-            except _cf.TimeoutError:
-                logging.exception("provider gemini-doubt FAILED after %.1fs (timeout) - falling back to next provider", _mono() - t0)
-                break
-            except Exception:
-                logging.exception("provider gemini-doubt FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
-                if _attempt == 0:
-                    _time.sleep(4)
-        logging.warning("provider gemini-doubt gave up - falling back to groq")
     if GROQ_API_KEY:
         t0 = _mono()
         try:
@@ -498,7 +518,17 @@ def answer_doubt(lecture_transcript, doubt, lang_code):
             logging.info("provider groq-doubt OK in %.1fs", _mono() - t0)
             return out
         except Exception:
-            logging.exception("provider groq-doubt FAILED after %.1fs - falling back to pollinations", _mono() - t0)
+            logging.exception("provider groq-doubt FAILED after %.1fs - falling back to gemini", _mono() - t0)
+    if GOOGLE_API_KEY:
+        t0 = _mono()
+        try:
+            out = doubt_gemini(lecture_transcript, doubt, lang_code)
+            logging.info("provider gemini-doubt OK in %.1fs", _mono() - t0)
+            return out
+        except _cf.TimeoutError:
+            logging.exception("provider gemini-doubt FAILED after %.1fs (timeout) - falling back to next provider", _mono() - t0)
+        except Exception:
+            logging.exception("provider gemini-doubt FAILED after %.1fs - falling back to next provider", _mono() - t0)
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
         for _attempt in range(2):
@@ -510,7 +540,9 @@ def answer_doubt(lecture_transcript, doubt, lang_code):
             except Exception:
                 logging.exception("provider pollinations-doubt FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
                 _time.sleep(3)
-    raise RuntimeError("no doubt-answering engine available")
+    logging.error("all doubt engines exhausted")
+    return ("All answer engines are busy right now. Please wait a minute and ask again.", {
+        "engine": "none - all providers busy", "real": False, "mode": "temporary failure"})
 
 async def tts(text, lang_code, out_path):
     logging.info("tts input [%s]: %s", lang_code, text[:160])
