@@ -201,10 +201,10 @@ def _gemini_call_with_guard(client, prompt, min_chars, what):
     so a small cap truncates the visible answer (Indic scripts are token-dense). Retry once with a bigger
     budget; raise if still unusable so the caller falls back to the keyless path instead of showing junk."""
     attempts = [(_safe_gemini_config(c), t) for c, t in [
-        ({"max_output_tokens": 4000, "thinking_config": {"thinking_budget": 512},
-          "automatic_function_calling": {"disable": True}}, 45),
+        ({"max_output_tokens": 1500, "thinking_config": {"thinking_budget": 0},
+          "automatic_function_calling": {"disable": True}}, 15),
         ({"max_output_tokens": 8000, "thinking_config": {"thinking_budget": 0},
-          "automatic_function_calling": {"disable": True}}, 25),
+          "automatic_function_calling": {"disable": True}}, 10),
     ]]
     last_len, last_finish = 0, "?"
     for cfg, attempt_timeout in attempts:
@@ -287,6 +287,57 @@ def explain_translate(transcript, lang_code):
     return " ".join(parts).strip(), {"engine": "MyMemory Translate (free, no key)", "real": True,
                   "mode": "direct translation - add GOOGLE_API_KEY for tutor-style simplification"}
 
+def explain_groq(transcript, lang_code):
+    """Tutor step via Groq's Llama (fast inference, free tier) - fallback when Gemini is slow or rate-limited."""
+    import requests
+    lang_name = LANGS[lang_code]["name"]
+    prompt = (
+        f"You are a friendly school tutor for South Indian students who heard this Hindi lecture transcript. "
+        f"Explain the lesson in simple {lang_name}, in 6-10 short sentences, like a patient teacher. "
+        f"Write technical terms transliterated in the target script only - never add English in brackets. Write formulas as plain text like P/Q = R/S, never LaTeX or markdown. "
+        f"Start directly with the explanation - no headings, no notes about the transcript. Never repeat the same word or phrase. "
+        f"Do not add topics that are not in the transcript.\n\nHindi transcript:\n{transcript}"
+    )
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+        json={"model": "llama-3.3-70b-versatile",
+              "messages": [{"role": "user", "content": prompt}],
+              "max_tokens": 1200, "temperature": 0.4},
+        timeout=30,
+    )
+    r.raise_for_status()
+    text = r.json()["choices"][0]["message"]["content"].strip()
+    if len(text) < 120:
+        raise RuntimeError(f"groq tutor answer too short ({len(text)} chars)")
+    return text, {"engine": "Llama 3.3 70B via Groq (free tier)", "real": True, "mode": "tutor explanation"}
+
+def doubt_groq(lecture_transcript, doubt, lang_code):
+    """Doubt answering via Groq's Llama - fallback when Gemini is slow or rate-limited."""
+    import requests
+    lang_name = LANGS[lang_code]["name"]
+    prompt = (
+        f"You are a patient school tutor. A student heard a Hindi lecture and asked a doubt. "
+        f"Answer in simple {lang_name}, in 2-4 short sentences, like a teacher. Write technical terms "
+        f"transliterated in the target script only - never add English in brackets. Write formulas as plain "
+        f"text like P/Q = R/S, never LaTeX or markdown. Never repeat the same word or phrase. "
+        f"If the doubt is unrelated to the lecture, say so politely in {lang_name} and answer briefly anyway."
+        f"\n\nLecture transcript:\n{lecture_transcript}\n\nStudent's doubt:\n{doubt}"
+    )
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+        json={"model": "llama-3.3-70b-versatile",
+              "messages": [{"role": "user", "content": prompt}],
+              "max_tokens": 600, "temperature": 0.4},
+        timeout=30,
+    )
+    r.raise_for_status()
+    text = r.json()["choices"][0]["message"]["content"].strip()
+    if len(text) < 40:
+        raise RuntimeError(f"groq doubt answer too short ({len(text)} chars)")
+    return text, {"engine": "Llama 3.3 70B via Groq (free tier)", "real": True, "mode": "tutor answer"}
+
 def explain_llm(transcript, lang_code):
     """No-key LLM tutor step via pollinations.ai (free anonymous tier).
     Sends the transcript to a third party; used only when no GOOGLE_API_KEY is set."""
@@ -324,13 +375,21 @@ def explain(transcript, lang_code):
                 logging.info("provider gemini-tutor OK in %.1fs", _mono() - t0)
                 return out
             except _cf.TimeoutError:
-                logging.exception("provider gemini-tutor FAILED after %.1fs (timeout) - falling back to pollinations", _mono() - t0)
+                logging.exception("provider gemini-tutor FAILED after %.1fs (timeout) - falling back to next provider", _mono() - t0)
                 break
             except Exception:
                 logging.exception("provider gemini-tutor FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
                 if _attempt == 0:
                     _time.sleep(4)  # transient 429s usually clear in seconds
-        logging.warning("provider gemini-tutor gave up - falling back to pollinations")
+        logging.warning("provider gemini-tutor gave up - falling back to groq")
+    if GROQ_API_KEY:
+        t0 = _mono()
+        try:
+            out = explain_groq(transcript, lang_code)
+            logging.info("provider groq-tutor OK in %.1fs", _mono() - t0)
+            return out
+        except Exception:
+            logging.exception("provider groq-tutor FAILED after %.1fs - falling back to pollinations", _mono() - t0)
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
         for _attempt in range(2):
@@ -425,13 +484,21 @@ def answer_doubt(lecture_transcript, doubt, lang_code):
                 logging.info("provider gemini-doubt OK in %.1fs", _mono() - t0)
                 return out
             except _cf.TimeoutError:
-                logging.exception("provider gemini-doubt FAILED after %.1fs (timeout) - falling back to pollinations", _mono() - t0)
+                logging.exception("provider gemini-doubt FAILED after %.1fs (timeout) - falling back to next provider", _mono() - t0)
                 break
             except Exception:
                 logging.exception("provider gemini-doubt FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
                 if _attempt == 0:
                     _time.sleep(4)
-        logging.warning("provider gemini-doubt gave up - falling back to pollinations")
+        logging.warning("provider gemini-doubt gave up - falling back to groq")
+    if GROQ_API_KEY:
+        t0 = _mono()
+        try:
+            out = doubt_groq(lecture_transcript, doubt, lang_code)
+            logging.info("provider groq-doubt OK in %.1fs", _mono() - t0)
+            return out
+        except Exception:
+            logging.exception("provider groq-doubt FAILED after %.1fs - falling back to pollinations", _mono() - t0)
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
         for _attempt in range(2):
@@ -472,7 +539,7 @@ def _stage(run_id, stage, prev=None, t0=None):
 def status():
     chain = {
         "asr": ("Gemini 3.5 Transcribe, falls back to Groq whisper-large-v3" if GROQ_API_KEY else "Gemini 3.5 Transcribe") if GOOGLE_API_KEY else ("Groq whisper-large-v3" if GROQ_API_KEY else f"Whisper {WHISPER_MODEL} local"),
-        "tutor": "Gemini 3.5 Flash" if GOOGLE_API_KEY else "LLM tutor via pollinations.ai (free, no key; Google/MyMemory Translate fallback)",
+        "tutor": ("Gemini 3.5 Flash, falls back to Llama 3.3 70B via Groq" if GROQ_API_KEY else "Gemini 3.5 Flash") if GOOGLE_API_KEY else ("Llama 3.3 70B via Groq" if GROQ_API_KEY else "LLM tutor via pollinations.ai (free, no key; Google/MyMemory Translate fallback)"),
         "tts": "Microsoft edge-tts",
         "keys": {"google": bool(GOOGLE_API_KEY), "groq": bool(GROQ_API_KEY)},
     }
