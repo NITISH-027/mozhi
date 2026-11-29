@@ -4,7 +4,7 @@ Hindi lecture audio in -> simple explanation out in Tamil / Malayalam / Telugu /
 
 Provider chain (best available is used automatically):
   ASR   : Gemini 3.5 Transcribe (GOOGLE_API_KEY) -> Groq whisper-large-v3 (GROQ_API_KEY) -> local faster-whisper
-  Tutor : Gemini 3.5 Flash (GOOGLE_API_KEY) -> Google Translate via deep-translator (translation only)
+  Tutor : Groq gpt-oss-120b (GROQ_API_KEY) -> Gemini 3.5 Flash (GOOGLE_API_KEY) -> pollinations.ai -> Google/MyMemory Translate
   TTS   : Microsoft edge-tts, free, no key
 """
 import os, io, re, uuid, asyncio, tempfile, subprocess, traceback, logging

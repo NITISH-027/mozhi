@@ -1,0 +1,12 @@
+services:
+  mozhi:
+    build: .
+    ports:
+      - "7860:7860"
+    environment:
+      PORT: "7860"
+      # Optional: set these in a local .env (see .env.example) and compose picks them up.
+      # Leave unset and Mozhi still runs on its free no-key engines.
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      WHISPER_MODEL: ${WHISPER_MODEL:-base}
