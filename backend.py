@@ -88,6 +88,29 @@ def _call_timed(fn, seconds, what):
 
 PROVIDER_TIMEOUT = 25  # seconds per external call on the hot path
 
+def _safe_gemini_config(cfg):
+    """google-genai versions differ in which GenerateContentConfig keys they accept
+    (e.g. transcription_config exists in none we tested, thinking_config only in newer ones).
+    Validate against the INSTALLED SDK schema and drop unsupported keys instead of crashing
+    with a pydantic ValidationError."""
+    if not cfg:
+        return {}
+    try:
+        from google.genai import types
+        types.GenerateContentConfig(**cfg)
+        return cfg
+    except Exception:
+        pass
+    cfg = {k: v for k, v in cfg.items() if k != "thinking_config"}
+    try:
+        from google.genai import types
+        types.GenerateContentConfig(**cfg)
+        logging.warning("gemini config: this google-genai version rejects thinking_config - calling without it")
+        return cfg
+    except Exception:
+        logging.warning("gemini config: this google-genai version rejects the config - calling with no config")
+        return {}
+
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
@@ -115,8 +138,8 @@ def transcribe_gemini(audio_path):
         f = client.files.upload(file=audio_path)
         r = client.models.generate_content(
             model="gemini-3.5-transcribe",
-            contents=[f],
-            config={"transcription_config": {"language_codes": ["hi-IN"]}},
+            contents=[f, "Transcribe this Hindi lecture audio verbatim, in Devanagari script. Output only the transcript."],
+            config=_safe_gemini_config({}),
         )
         return r.text.strip()
     text = _call_timed(_go, PROVIDER_TIMEOUT, "gemini-asr")
@@ -161,10 +184,10 @@ def _gemini_call_with_guard(client, prompt, min_chars, what):
     """Call gemini-3.5-flash with room to think AND write. max_output_tokens covers thinking tokens too,
     so a small cap truncates the visible answer (Indic scripts are token-dense). Retry once with a bigger
     budget; raise if still unusable so the caller falls back to the keyless path instead of showing junk."""
-    attempts = [
+    attempts = [_safe_gemini_config(c) for c in [
         {"max_output_tokens": 4000, "thinking_config": {"thinking_budget": 512}},
         {"max_output_tokens": 8000, "thinking_config": {"thinking_budget": 0}},
-    ]
+    ]]
     last_len, last_finish = 0, "?"
     for cfg in attempts:
         r = _call_timed(lambda: client.models.generate_content(model="gemini-3.5-flash", contents=prompt, config=cfg),

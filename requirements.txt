@@ -5,6 +5,6 @@ faster-whisper==1.2.1
 edge-tts
 deep-translator
 requests
-google-genai
+google-genai==2.33.0
 numpy
 python-dotenv
