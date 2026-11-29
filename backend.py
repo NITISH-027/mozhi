@@ -70,6 +70,24 @@ def speechify(text):
 
 CACHE_V = 2  # bump when text/audio cleanup changes; stale caches get their voice regenerated
 
+def _mono():
+    import time
+    return time.monotonic()
+
+def _call_timed(fn, seconds, what):
+    """Hard timeout for a blocking provider call. On timeout the worker thread is abandoned
+    (Python cannot kill threads) and TimeoutError raises, so a hung provider fails fast and
+    the caller falls back instead of waiting a minute."""
+    import concurrent.futures
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    fut = ex.submit(fn)
+    try:
+        return fut.result(timeout=seconds)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+PROVIDER_TIMEOUT = 25  # seconds per external call on the hot path
+
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
@@ -93,13 +111,16 @@ def transcribe_local(audio_path):
 def transcribe_gemini(audio_path):
     from google import genai
     client = genai.Client(api_key=GOOGLE_API_KEY)
-    f = client.files.upload(file=audio_path)
-    r = client.models.generate_content(
-        model="gemini-3.5-transcribe",
-        contents=[f],
-        config={"transcription_config": {"language_codes": ["hi-IN"]}},
-    )
-    return r.text.strip(), {"engine": "Gemini 3.5 Transcribe (Google free tier)", "real": True}
+    def _go():
+        f = client.files.upload(file=audio_path)
+        r = client.models.generate_content(
+            model="gemini-3.5-transcribe",
+            contents=[f],
+            config={"transcription_config": {"language_codes": ["hi-IN"]}},
+        )
+        return r.text.strip()
+    text = _call_timed(_go, PROVIDER_TIMEOUT, "gemini-asr")
+    return text, {"engine": "Gemini 3.5 Transcribe (Google free tier)", "real": True}
 
 def transcribe_groq(audio_path):
     import requests
@@ -109,23 +130,32 @@ def transcribe_groq(audio_path):
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
             files={"file": (Path(audio_path).name, fh, "audio/wav")},
             data={"model": "whisper-large-v3", "language": "hi"},
-            timeout=120,
+            timeout=30,
         )
     r.raise_for_status()
     return r.json()["text"].strip(), {"engine": "Whisper large-v3 (Groq free tier)", "real": True}
 
 def transcribe(audio_path):
+    t0 = _mono()
     if GOOGLE_API_KEY:
         try:
-            return transcribe_gemini(audio_path)
+            out = transcribe_gemini(audio_path)
+            logging.info("provider gemini-asr OK in %.1fs", _mono() - t0)
+            return out
         except Exception:
-            pass
+            logging.exception("provider gemini-asr FAILED after %.1fs - falling back to groq", _mono() - t0)
+    t0 = _mono()
     if GROQ_API_KEY:
         try:
-            return transcribe_groq(audio_path)
+            out = transcribe_groq(audio_path)
+            logging.info("provider groq-asr OK in %.1fs", _mono() - t0)
+            return out
         except Exception:
-            pass
-    return transcribe_local(audio_path)
+            logging.exception("provider groq-asr FAILED after %.1fs - falling back to local whisper", _mono() - t0)
+    t0 = _mono()
+    out = transcribe_local(audio_path)
+    logging.info("provider local-whisper-asr OK in %.1fs", _mono() - t0)
+    return out
 
 def _gemini_call_with_guard(client, prompt, min_chars, what):
     """Call gemini-3.5-flash with room to think AND write. max_output_tokens covers thinking tokens too,
@@ -137,7 +167,8 @@ def _gemini_call_with_guard(client, prompt, min_chars, what):
     ]
     last_len, last_finish = 0, "?"
     for cfg in attempts:
-        r = client.models.generate_content(model="gemini-3.5-flash", contents=prompt, config=cfg)
+        r = _call_timed(lambda: client.models.generate_content(model="gemini-3.5-flash", contents=prompt, config=cfg),
+                        PROVIDER_TIMEOUT, f"gemini-{what}")
         try:
             text = (r.text or "").strip()
         except Exception:
@@ -220,7 +251,7 @@ def explain_llm(transcript, lang_code):
     body = _json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request("https://text.pollinations.ai/openai", data=body,
                                  headers={"Content-Type": "application/json"})
-    r = _json.load(urllib.request.urlopen(req, timeout=90))
+    r = _json.load(urllib.request.urlopen(req, timeout=45))
     text = r["choices"][0]["message"]["content"].strip()
     if len(text) < 40:
         raise RuntimeError("llm returned too little")
@@ -228,18 +259,25 @@ def explain_llm(transcript, lang_code):
                   "real": True, "mode": "tutor explanation"}
 
 def explain(transcript, lang_code):
+    t0 = _mono()
     if GOOGLE_API_KEY:
         try:
-            return explain_gemini(transcript, lang_code)
+            out = explain_gemini(transcript, lang_code)
+            logging.info("provider gemini-tutor OK in %.1fs", _mono() - t0)
+            return out
         except Exception:
-            pass
+            logging.exception("provider gemini-tutor FAILED after %.1fs - falling back to pollinations", _mono() - t0)
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
-        for _attempt in range(3):
+        for _attempt in range(2):
+            t0 = _mono()
             try:
-                return explain_llm(transcript, lang_code)
+                out = explain_llm(transcript, lang_code)
+                logging.info("provider pollinations-tutor OK in %.1fs", _mono() - t0)
+                return out
             except Exception:
-                _time.sleep(12)
+                logging.exception("provider pollinations-tutor FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
+                _time.sleep(3)
     return explain_translate(transcript, lang_code)
 
 def transcribe_doubt(audio_path):
@@ -254,7 +292,7 @@ def transcribe_doubt(audio_path):
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
                     files={"file": (Path(audio_path).name, fh, "audio/wav")},
                     data={"model": "whisper-large-v3", "response_format": "verbose_json"},  # no language param = auto-detect
-                    timeout=120,
+                    timeout=30,
                 )
             r.raise_for_status()
             j = r.json()
@@ -306,7 +344,7 @@ def doubt_llm(lecture_transcript, doubt, lang_code):
     body = _json.dumps({"model": "openai", "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request("https://text.pollinations.ai/openai", data=body,
                                  headers={"Content-Type": "application/json"})
-    r = _json.load(urllib.request.urlopen(req, timeout=90))
+    r = _json.load(urllib.request.urlopen(req, timeout=45))
     text = r["choices"][0]["message"]["content"].strip()
     if len(text) < 10:
         raise RuntimeError("llm returned too little")
@@ -314,25 +352,32 @@ def doubt_llm(lecture_transcript, doubt, lang_code):
                   "real": True, "mode": "tutor answer"}
 
 def answer_doubt(lecture_transcript, doubt, lang_code):
+    t0 = _mono()
     if GOOGLE_API_KEY:
         try:
-            return doubt_gemini(lecture_transcript, doubt, lang_code)
+            out = doubt_gemini(lecture_transcript, doubt, lang_code)
+            logging.info("provider gemini-doubt OK in %.1fs", _mono() - t0)
+            return out
         except Exception:
-            pass
+            logging.exception("provider gemini-doubt FAILED after %.1fs - falling back to pollinations", _mono() - t0)
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
-        for _attempt in range(3):
+        for _attempt in range(2):
+            t0 = _mono()
             try:
-                return doubt_llm(lecture_transcript, doubt, lang_code)
+                out = doubt_llm(lecture_transcript, doubt, lang_code)
+                logging.info("provider pollinations-doubt OK in %.1fs", _mono() - t0)
+                return out
             except Exception:
-                _time.sleep(12)
+                logging.exception("provider pollinations-doubt FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
+                _time.sleep(3)
     raise RuntimeError("no doubt-answering engine available")
 
 async def tts(text, lang_code, out_path):
     logging.info("tts input [%s]: %s", lang_code, text[:160])
     import edge_tts
     voice = LANGS[lang_code]["voice"]
-    await edge_tts.Communicate(text, voice).save(str(out_path))
+    await asyncio.wait_for(edge_tts.Communicate(text, voice).save(str(out_path)), timeout=45)
     return {"engine": f"Microsoft {voice} (edge-tts, free)", "real": True}
 
 app = FastAPI(title="Mozhi")
