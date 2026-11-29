@@ -88,6 +88,21 @@ def _call_timed(fn, seconds, what):
 
 PROVIDER_TIMEOUT = 25  # seconds per external call on the hot path
 
+def _gemini_client():
+    """Gemini client that fails fast: SDK-internal retry/backoff disabled (our dispatcher owns retries)
+    and an HTTP-level timeout backs up the outer hard cap."""
+    from google import genai
+    try:
+        from google.genai import types
+        http_options = types.HttpOptions(
+            timeout=PROVIDER_TIMEOUT * 1000,
+            retry_options=types.HttpRetryOptions(attempts=1),  # no hidden 429 backoff inside the call
+        )
+        return genai.Client(api_key=GOOGLE_API_KEY, http_options=http_options)
+    except Exception:
+        logging.warning("gemini client: this SDK version rejects http_options - plain client")
+        return genai.Client(api_key=GOOGLE_API_KEY)
+
 def _safe_gemini_config(cfg):
     """google-genai versions differ in which GenerateContentConfig keys they accept
     (e.g. transcription_config exists in none we tested, thinking_config only in newer ones).
@@ -101,15 +116,17 @@ def _safe_gemini_config(cfg):
         return cfg
     except Exception:
         pass
-    cfg = {k: v for k, v in cfg.items() if k != "thinking_config"}
-    try:
-        from google.genai import types
-        types.GenerateContentConfig(**cfg)
-        logging.warning("gemini config: this google-genai version rejects thinking_config - calling without it")
-        return cfg
-    except Exception:
-        logging.warning("gemini config: this google-genai version rejects the config - calling with no config")
-        return {}
+    for drop_key in ("automatic_function_calling", "thinking_config"):
+        cfg = {k: v for k, v in cfg.items() if k != drop_key}
+        try:
+            from google.genai import types
+            types.GenerateContentConfig(**cfg)
+            logging.warning("gemini config: SDK rejects %s - calling without it", drop_key)
+            return cfg
+        except Exception:
+            pass
+    logging.warning("gemini config: this google-genai version rejects the config - calling with no config")
+    return {}
 
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -132,8 +149,7 @@ def transcribe_local(audio_path):
                   "real": True, "pipeline": info}
 
 def transcribe_gemini(audio_path):
-    from google import genai
-    client = genai.Client(api_key=GOOGLE_API_KEY)
+    client = _gemini_client()
     def _go():
         f = client.files.upload(file=audio_path)
         r = client.models.generate_content(
@@ -184,14 +200,16 @@ def _gemini_call_with_guard(client, prompt, min_chars, what):
     """Call gemini-3.5-flash with room to think AND write. max_output_tokens covers thinking tokens too,
     so a small cap truncates the visible answer (Indic scripts are token-dense). Retry once with a bigger
     budget; raise if still unusable so the caller falls back to the keyless path instead of showing junk."""
-    attempts = [_safe_gemini_config(c) for c in [
-        {"max_output_tokens": 4000, "thinking_config": {"thinking_budget": 512}},
-        {"max_output_tokens": 8000, "thinking_config": {"thinking_budget": 0}},
+    attempts = [(_safe_gemini_config(c), t) for c, t in [
+        ({"max_output_tokens": 4000, "thinking_config": {"thinking_budget": 512},
+          "automatic_function_calling": {"disable": True}}, 45),
+        ({"max_output_tokens": 8000, "thinking_config": {"thinking_budget": 0},
+          "automatic_function_calling": {"disable": True}}, 25),
     ]]
     last_len, last_finish = 0, "?"
-    for cfg in attempts:
+    for cfg, attempt_timeout in attempts:
         r = _call_timed(lambda: client.models.generate_content(model="gemini-3.5-flash", contents=prompt, config=cfg),
-                        PROVIDER_TIMEOUT, f"gemini-{what}")
+                        attempt_timeout, f"gemini-{what}")
         try:
             text = (r.text or "").strip()
         except Exception:
@@ -208,8 +226,7 @@ def _gemini_call_with_guard(client, prompt, min_chars, what):
     raise RuntimeError(f"Gemini {what} unusable after retry (last len={last_len}, finish={last_finish}) - falling back to keyless path")
 
 def explain_gemini(transcript, lang_code):
-    from google import genai
-    client = genai.Client(api_key=GOOGLE_API_KEY)
+    client = _gemini_client()
     lang_name = LANGS[lang_code]["name"]
     prompt = (
         f"You are a friendly school tutor for South Indian students who heard this Hindi lecture transcript. "
@@ -307,7 +324,7 @@ def explain(transcript, lang_code):
                 logging.info("provider gemini-tutor OK in %.1fs", _mono() - t0)
                 return out
             except _cf.TimeoutError:
-                logging.exception("provider gemini-tutor TIMED OUT after %.1fs - falling back to pollinations", _mono() - t0)
+                logging.exception("provider gemini-tutor FAILED after %.1fs (timeout) - falling back to pollinations", _mono() - t0)
                 break
             except Exception:
                 logging.exception("provider gemini-tutor FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
@@ -358,8 +375,7 @@ def transcribe_doubt(audio_path):
                   "detected_language": info.language}
 
 def doubt_gemini(lecture_transcript, doubt, lang_code):
-    from google import genai
-    client = genai.Client(api_key=GOOGLE_API_KEY)
+    client = _gemini_client()
     lang_name = LANGS[lang_code]["name"]
     prompt = (
         f"You are a patient school tutor. A student heard a Hindi lecture and asked a doubt. "
@@ -409,7 +425,7 @@ def answer_doubt(lecture_transcript, doubt, lang_code):
                 logging.info("provider gemini-doubt OK in %.1fs", _mono() - t0)
                 return out
             except _cf.TimeoutError:
-                logging.exception("provider gemini-doubt TIMED OUT after %.1fs - falling back to pollinations", _mono() - t0)
+                logging.exception("provider gemini-doubt FAILED after %.1fs (timeout) - falling back to pollinations", _mono() - t0)
                 break
             except Exception:
                 logging.exception("provider gemini-doubt FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
