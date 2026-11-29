@@ -1,8 +1,6 @@
 # 🎙️ Mozhi - the voice-first AI tutor for Bharat
 
-> 🎬 **Demo video (YouTube):** https://youtu.be/PASTE_VIDEO_ID_HERE
->
-> _(upload the demo to YouTube - public or unlisted, 3 min max - and paste the link above)_
+> 🎬 **Demo video (YouTube):** https://youtu.be/3jFJWNt6tyA
 >
 > 🌐 **Live app:** https://mozhi-lp9x.onrender.com
 
@@ -71,5 +69,5 @@ docker run -p 7860:7860 mozhi
 
 ## 🎥 See it in action
 
-- Video (YouTube): https://youtu.be/PASTE_VIDEO_ID_HERE
+- Video (YouTube): https://youtu.be/3jFJWNt6tyA
 - Live: https://mozhi-lp9x.onrender.com (free tier sleeps when idle; first load can take ~30s to wake)
