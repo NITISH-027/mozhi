@@ -3,6 +3,3 @@ __pycache__/
 *.pyc
 static/out/in_*.wav
 static/out/*.16k.wav
-
-.venv/
-__pycache__/

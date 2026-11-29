@@ -243,7 +243,26 @@ def explain(transcript, lang_code):
     return explain_translate(transcript, lang_code)
 
 def transcribe_doubt(audio_path):
-    """Local whisper, auto language detection (doubts may be in the student's own language, Hindi or English)."""
+    """Doubt audio ASR with language auto-detection (doubts may be in the student's own language, Hindi or English).
+    Prefers Groq (no download, no RAM); local whisper is the no-key fallback and stays small via WHISPER_MODEL."""
+    if GROQ_API_KEY:
+        try:
+            import requests
+            with open(audio_path, "rb") as fh:
+                r = requests.post(
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                    files={"file": (Path(audio_path).name, fh, "audio/wav")},
+                    data={"model": "whisper-large-v3", "response_format": "verbose_json"},  # no language param = auto-detect
+                    timeout=120,
+                )
+            r.raise_for_status()
+            j = r.json()
+            lang = j.get("language", "?")
+            return j["text"].strip(), {"engine": f"Whisper large-v3 (Groq free tier, auto-detected: {lang})",
+                                       "real": True, "detected_language": lang}
+        except Exception:
+            traceback.print_exc()
     global _whisper
     from faster_whisper import WhisperModel
     if _whisper is None:
