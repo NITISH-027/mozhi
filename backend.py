@@ -567,11 +567,29 @@ def _stage(run_id, stage, prev=None, t0=None):
         logging.info("run %s stage %s took %.1fs", run_id or "-", stage, __import__("time").monotonic() - t0)
     return __import__("time").monotonic()
 
+def _chain_tutor():
+    """Footer chain text: names the tutor engines in the order they are actually tried."""
+    groq = None
+    if GROQ_API_KEY:
+        try:
+            groq = _GROQ_MODELS[0] if _GROQ_MODELS else None  # discovered on first tutor call
+        except Exception:
+            groq = None
+    parts = []
+    if GROQ_API_KEY:
+        parts.append(f"{groq} via Groq" if groq else "Groq Llama-class (model auto-detected on first run)")
+    if GOOGLE_API_KEY:
+        parts.append("Gemini 3.5 Flash")
+    if not parts:
+        return "LLM tutor via pollinations.ai (free, no key; Google/MyMemory Translate fallback)"
+    parts.append("pollinations.ai")
+    return " -> ".join(parts)
+
 @app.get("/api/status")
 def status():
     chain = {
         "asr": ("Gemini 3.5 Transcribe, falls back to Groq whisper-large-v3" if GROQ_API_KEY else "Gemini 3.5 Transcribe") if GOOGLE_API_KEY else ("Groq whisper-large-v3" if GROQ_API_KEY else f"Whisper {WHISPER_MODEL} local"),
-        "tutor": ("Gemini 3.5 Flash, falls back to Llama 3.3 70B via Groq" if GROQ_API_KEY else "Gemini 3.5 Flash") if GOOGLE_API_KEY else ("Llama 3.3 70B via Groq" if GROQ_API_KEY else "LLM tutor via pollinations.ai (free, no key; Google/MyMemory Translate fallback)"),
+        "tutor": _chain_tutor(),
         "tts": "Microsoft edge-tts",
         "keys": {"google": bool(GOOGLE_API_KEY), "groq": bool(GROQ_API_KEY)},
     }
