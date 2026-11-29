@@ -198,11 +198,26 @@ def explain_gemini(transcript, lang_code):
     text = _gemini_call_with_guard(client, prompt, 120, "explain")
     return text, {"engine": "Gemini 3.5 Flash (Google free tier)", "real": True, "mode": "tutor explanation"}
 
+_TR_LOCK = __import__("threading").Lock()
+_TR_LAST = [0.0]
+def _throttled_translate(tr_obj, text, min_gap=0.35):
+    """Google/MyMemory free endpoints cap ~5 req/s per IP (and Render shares egress IPs).
+    Serialize and space calls so we never burst over the limit."""
+    import time as _t
+    with _TR_LOCK:
+        wait = _TR_LAST[0] + min_gap - _t.monotonic()
+        if wait > 0:
+            _t.sleep(wait)
+        try:
+            return tr_obj.translate(text)
+        finally:
+            _TR_LAST[0] = _t.monotonic()
+
 def explain_translate(transcript, lang_code):
     from deep_translator import GoogleTranslator, MyMemoryTranslator
     try:
         chunks = [transcript[i:i+4500] for i in range(0, len(transcript), 4500)]
-        out = [GoogleTranslator(source="hi", target=lang_code).translate(c) for c in chunks]
+        out = [_throttled_translate(GoogleTranslator(source="hi", target=lang_code), c) for c in chunks]
         return " ".join(out).strip(), {"engine": "Google Translate (free, no key)", "real": True,
                       "mode": "direct translation - add GOOGLE_API_KEY for tutor-style simplification"}
     except Exception:
@@ -224,11 +239,11 @@ def explain_translate(transcript, lang_code):
     parts, buf = [], ""
     for s in sents:
         if len(buf) + len(s) > 450:
-            parts.append(tr.translate(buf)); time.sleep(1.2); buf = s
+            parts.append(_throttled_translate(tr, buf, min_gap=1.2)); buf = s
         else:
             buf = (buf + " " + s).strip()
     if buf:
-        parts.append(tr.translate(buf))
+        parts.append(_throttled_translate(tr, buf, min_gap=1.2))
     return " ".join(parts).strip(), {"engine": "MyMemory Translate (free, no key)", "real": True,
                   "mode": "direct translation - add GOOGLE_API_KEY for tutor-style simplification"}
 
@@ -259,14 +274,23 @@ def explain_llm(transcript, lang_code):
                   "real": True, "mode": "tutor explanation"}
 
 def explain(transcript, lang_code):
-    t0 = _mono()
+    import concurrent.futures as _cf
     if GOOGLE_API_KEY:
-        try:
-            out = explain_gemini(transcript, lang_code)
-            logging.info("provider gemini-tutor OK in %.1fs", _mono() - t0)
-            return out
-        except Exception:
-            logging.exception("provider gemini-tutor FAILED after %.1fs - falling back to pollinations", _mono() - t0)
+        import time as _time
+        for _attempt in range(2):
+            t0 = _mono()
+            try:
+                out = explain_gemini(transcript, lang_code)
+                logging.info("provider gemini-tutor OK in %.1fs", _mono() - t0)
+                return out
+            except _cf.TimeoutError:
+                logging.exception("provider gemini-tutor TIMED OUT after %.1fs - falling back to pollinations", _mono() - t0)
+                break
+            except Exception:
+                logging.exception("provider gemini-tutor FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
+                if _attempt == 0:
+                    _time.sleep(4)  # transient 429s usually clear in seconds
+        logging.warning("provider gemini-tutor gave up - falling back to pollinations")
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
         for _attempt in range(2):
@@ -352,14 +376,23 @@ def doubt_llm(lecture_transcript, doubt, lang_code):
                   "real": True, "mode": "tutor answer"}
 
 def answer_doubt(lecture_transcript, doubt, lang_code):
-    t0 = _mono()
+    import concurrent.futures as _cf
     if GOOGLE_API_KEY:
-        try:
-            out = doubt_gemini(lecture_transcript, doubt, lang_code)
-            logging.info("provider gemini-doubt OK in %.1fs", _mono() - t0)
-            return out
-        except Exception:
-            logging.exception("provider gemini-doubt FAILED after %.1fs - falling back to pollinations", _mono() - t0)
+        import time as _time
+        for _attempt in range(2):
+            t0 = _mono()
+            try:
+                out = doubt_gemini(lecture_transcript, doubt, lang_code)
+                logging.info("provider gemini-doubt OK in %.1fs", _mono() - t0)
+                return out
+            except _cf.TimeoutError:
+                logging.exception("provider gemini-doubt TIMED OUT after %.1fs - falling back to pollinations", _mono() - t0)
+                break
+            except Exception:
+                logging.exception("provider gemini-doubt FAILED after %.1fs (attempt %d/2)", _mono() - t0, _attempt + 1)
+                if _attempt == 0:
+                    _time.sleep(4)
+        logging.warning("provider gemini-doubt gave up - falling back to pollinations")
     if os.environ.get("VAA_NO_LLM", "0") != "1":
         import time as _time
         for _attempt in range(2):
